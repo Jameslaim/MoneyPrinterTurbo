@@ -696,12 +696,16 @@ def _encode_narration(source_file: str, output_file: str) -> bool:
     return voice._publish_tts_ffmpeg_output(command, output_file, "useapi.net audio encode")
 
 
-def _join_narration(part_files: list[str], output_file: str, channels: int) -> bool:
+def _join_narration(
+    part_files: list[str], output_file: str, channels: int, decoded_durations: list[float],
+) -> bool:
     # The pause-tag path already joins parts sample-accurately. voice.py imports
     # every provider, so its helpers are imported at call time.
     from app.services import voice
 
-    return voice._concat_audio_files(part_files, output_file, channels=channels)
+    return voice._concat_audio_files(
+        part_files, output_file, channels=channels, decoded_durations=decoded_durations
+    )
 
 
 def _audio_duration(file_path: str) -> float:
@@ -744,12 +748,13 @@ def _chunked_tts(
                     logger.info(f"{provider}: reading part {index + 1}/{len(chunks)}")
                 request_speech(chunk, chunk_file)
                 tts_audio.validate_remote_tts_audio(chunk_file)
-                chunk_durations.append(_audio_duration(chunk_file))
+                # Preserve the early duration validity check before another paid request.
+                _audio_duration(chunk_file)
                 chunk_files.append(chunk_file)
 
             staged_file = os.path.join(temp_dir, f"narration{output_suffix}")
             if len(chunk_files) > 1:
-                written = _join_narration(chunk_files, staged_file, channels)
+                written = _join_narration(chunk_files, staged_file, channels, chunk_durations)
             elif chunk_suffix.lower() == output_suffix.lower():
                 shutil.copyfile(chunk_files[0], staged_file)
                 written = True
@@ -759,24 +764,28 @@ def _chunked_tts(
                 logger.error(f"{provider}: failed to write the narration audio")
                 return None
             total_duration = _audio_duration(staged_file)
+            if len(chunk_files) == 1:
+                chunk_durations = [total_duration]
+            elif len(chunk_durations) != len(chunk_files):
+                raise ValueError("missing decoded narration part durations")
             os.replace(staged_file, voice_file)
     except (useapi_audio.UseAPIAudioError, OSError, ValueError) as exc:
         logger.error(f"{provider} failed: {useapi_audio.safe_text(exc)}")
         return None
 
-    # Spread the measured total over the parts so the last subtitle ends with
-    # the audio even when re-encoding shifted the length slightly.
-    scale = total_duration / sum(chunk_durations)
+    # The join re-encodes the decoded samples once, without padding between
+    # parts. Container duration estimates (including MP3 encoder padding)
+    # cannot locate the actual boundary of each part in that PCM timeline.
     sub_maker = tts_audio.ensure_legacy_submaker_fields(SubMaker())
     offset_100ns = 0
     for chunk, chunk_duration in zip(chunks, chunk_durations):
         chunk_maker = tts_audio.populate_legacy_submaker_with_full_text(
-            SubMaker(), chunk, chunk_duration * scale
+            SubMaker(), chunk, chunk_duration
         )
         for sentence, (start, end) in zip(chunk_maker.subs, chunk_maker.offset):
             sub_maker.subs.append(sentence)
             sub_maker.offset.append((start + offset_100ns, end + offset_100ns))
-        offset_100ns += int(chunk_duration * scale * 10000000)
+        offset_100ns += int(chunk_duration * 10000000)
     logger.success(f"{provider} succeeded: {voice_file}")
     return sub_maker
 

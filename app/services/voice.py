@@ -361,13 +361,18 @@ def apply_audio_volume(audio_file: str, output_file: str, volume: float) -> bool
     ]
     return _publish_tts_ffmpeg_output(command, output_file, "audio export volume")
 
-def _concat_audio_files(audio_files: list[str], output_file: str, *, channels: int = 1) -> bool:
+def _concat_audio_files(
+    audio_files: list[str], output_file: str, *, channels: int = 1,
+    decoded_durations: list[float] | None = None,
+) -> bool:
     """
     使用 PCM 解码与统一重编码合并多个音频分段。
 
     将所有输入分段统一转换为标准 PCM (24000Hz 16-bit，默认单声道) 样本进行无缝拼接，
     最后一次性编码为目标文件（如 MP3），彻底解决因每个 MP3 片段编码器延迟与填充（delay/padding）
     累积而导致的音画不同步及字幕漂移问题。
+    A multipart caller may collect the durations of the PCM parts actually
+    appended. Only publish those durations when the concatenation succeeds.
     """
     if not audio_files:
         return False
@@ -383,6 +388,7 @@ def _concat_audio_files(audio_files: list[str], output_file: str, *, channels: i
     with tempfile.TemporaryDirectory() as concat_temp:
         temp_combined_wav = os.path.join(concat_temp, "combined_master.wav")
         combined_frames = 0
+        part_durations = []
         with wave.open(temp_combined_wav, "wb") as combined_wave:
             combined_wave.setnchannels(channels)
             combined_wave.setsampwidth(2)
@@ -403,6 +409,7 @@ def _concat_audio_files(audio_files: list[str], output_file: str, *, channels: i
                 combined_frames += chunk_frames
 
             for idx, f in enumerate(audio_files):
+                frames_before = combined_frames
                 if not os.path.exists(f) or os.path.getsize(f) == 0:
                     logger.error(f"narration chunk is missing or empty: {f}")
                     return False
@@ -459,30 +466,36 @@ def _concat_audio_files(audio_files: list[str], output_file: str, *, channels: i
                         logger.error(f"failed to decode audio chunk with ffmpeg: {res.stderr}")
                         return False
 
+                if decoded_durations is not None:
+                    part_durations.append((combined_frames - frames_before) / target_sample_rate)
+
         if not combined_frames:
             logger.error("no valid audio samples to concatenate")
             return False
 
         if output_file.lower().endswith(".wav"):
             shutil.copyfile(temp_combined_wav, output_file)
-            return True
-
-        command = [
-            ffmpeg_binary,
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            temp_combined_wav,
-            "-codec:a",
-            "libmp3lame",
-            "-q:a",
-            "4",
-        ]
-        return _publish_tts_ffmpeg_output(
-            command, output_file, "pause audio encode"
-        )
+            written = True
+        else:
+            command = [
+                ffmpeg_binary,
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                temp_combined_wav,
+                "-codec:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+            ]
+            written = _publish_tts_ffmpeg_output(
+                command, output_file, "pause audio encode"
+            )
+        if written and decoded_durations is not None:
+            decoded_durations.extend(part_durations)
+        return written
 
 
 def _tts_with_pauses(

@@ -41,9 +41,10 @@ def pipeline(tmp_path):
         calls["account_reads"].append(url)
         return calls["accounts"]
 
-    def concat(files, output, *, channels):
+    def concat(files, output, *, channels, decoded_durations):
         assert channels == 1
         calls["concat"] = list(files)
+        decoded_durations.extend([1.0] * len(files))
         with open(output, "wb") as handle:
             handle.write(b"joined")
         return True
@@ -171,6 +172,21 @@ def test_a_long_kling_script_is_split_at_sentences_and_joined_in_order(
     # Offsets run on across the joins without going backwards.
     ends = [end for _start, end in sub_maker.offset]
     assert ends == sorted(ends)
+    assert ends[-1] == len(chunks) * 10_000_000
+
+
+@pytest.mark.parametrize("invalid", [0.0, float("nan"), float("inf")])
+def test_invalid_first_part_duration_prevents_more_speech_requests(tmp_path, pipeline, invalid):
+    text = ("This sentence is read aloud by the narrator. " * 400).strip()
+    output = tmp_path / "audio.mp3"
+    output.write_bytes(b"previous narration")
+    _Clip.durations = {"chunk_0.mp3": invalid}
+    with patch.object(useapi_tts, "kling_tts", side_effect=_fake_synth(pipeline)) as kling:
+        result = voice.tts(text, "useapi-kling:voice_1", 1.0, str(output))
+    kling.assert_called_once()
+    assert result is None
+    assert output.read_bytes() == b"previous narration"
+    assert pipeline["concat"] is None
 
 
 def test_an_unsupported_kling_speed_is_reported_and_kept_in_range(tmp_path, pipeline):
